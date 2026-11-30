@@ -79,6 +79,7 @@ jobs:
             tests/test_manual_account_login.py \
             tests/test_account_browser_failures.py \
             tests/test_facebook_sessions.py \
+            tests/test_account_city_status.py \
             tests/test_hanggent_integration.py \
             tests/test_recaptcha_login_requests.py \
             tests/test_run_receipts.py \

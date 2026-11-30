@@ -147,6 +147,7 @@ class FacebookSessionStore:
             ),
             "session_valid": valid,
             "credentials_configured": configured,
+            "search_city": credentials.get("search_city") or None,
             "username_hint": (
                 (str(credentials.get("username", ""))[:2] + "***")
                 if credentials.get("username")
