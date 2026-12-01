@@ -1,8 +1,8 @@
 """Offline regressions against the real config-to-Facebook URL path."""
 
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -36,7 +36,9 @@ def search_urls(item: FacebookItemConfig, account: FacebookMarketplaceConfig) ->
     return urls
 
 
-@pytest.mark.parametrize("country,city,currency", [("can", "vancouver", "CAD"), ("usa", "houston", "USD")])
+@pytest.mark.parametrize(
+    "country,city,currency", [("can", "vancouver", "CAD"), ("usa", "houston", "USD")]
+)
 def test_hanggent_watch_searches_shared_account_city(
     tmp_path: Path, country: str, city: str, currency: str
 ) -> None:
@@ -44,7 +46,9 @@ def test_hanggent_watch_searches_shared_account_city(
     service.connect_account(8, {"search_city": city})
     service.upsert(
         "hanggent_u8_w6",
-        HanggentWatch(["Tesla Model 3", "Tesla Model Y"], country, min_price=10000, max_price=40000),
+        HanggentWatch(
+            ["Tesla Model 3", "Tesla Model Y"], country, min_price=10000, max_price=40000
+        ),
     )
     config = Config([tmp_path / "u8" / "config.toml"])
     item = config.item["hanggent_u8_w6"]
@@ -75,7 +79,7 @@ def test_legacy_snapshot_uses_account_geometry_without_rewriting(
     snapshot = tmp_path / "sealed-config.toml"
     original = (
         '[marketplace.facebook]\nsearch_city = ["burnaby", "calgary"]\n'
-        'radius = [10, 100]\n[user.hanggent]\nnotify_with = []\n'
+        "radius = [10, 100]\n[user.hanggent]\nnotify_with = []\n"
         '[item.hanggent_u8_w6]\nsearch_phrases = ["Tesla"]\n'
         f'search_region = "{country}"\nmarketplace = "facebook"\n'
     )
@@ -84,22 +88,25 @@ def test_legacy_snapshot_uses_account_geometry_without_rewriting(
     item = config.item["hanggent_u8_w6"]
     urls = search_urls(item, config.marketplace["facebook"])
     assert [urlsplit(url).path for url in urls] == [
-        "/marketplace/burnaby/search", "/marketplace/calgary/search"
+        "/marketplace/burnaby/search",
+        "/marketplace/calgary/search",
     ]
     assert [parse_qs(urlsplit(url).query)["radius"] for url in urls] == [["10"], ["100"]]
     assert item.currency == [currency, currency]
     assert snapshot.read_text(encoding="utf-8") == original
 
 
-def test_generic_regional_monitor_keeps_region_expansion(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["vehicle", "hanggent_u0_w6", "hanggent_u8_w6_extra"])
+def test_generic_regional_monitor_keeps_region_expansion(tmp_path: Path, name: str) -> None:
     path = tmp_path / "generic.toml"
     path.write_text(
         '[marketplace.facebook]\nsearch_city = "vancouver"\n'
-        '[user.me]\nnotify_with = []\n[item.vehicle]\n'
-        'search_phrases = ["Tesla"]\nsearch_region = "can"\n', encoding="utf-8"
+        f"[user.me]\nnotify_with = []\n[item.{name}]\n"
+        'search_phrases = ["Tesla"]\nsearch_region = "can"\n',
+        encoding="utf-8",
     )
     config = Config([path])
-    item = config.item["vehicle"]
+    item = config.item[name]
     urls = search_urls(item, config.marketplace["facebook"])
     assert len(urls) == 9
     assert all("/vancouver/" not in url for url in urls)
@@ -110,9 +117,10 @@ def test_generic_regional_monitor_keeps_region_expansion(tmp_path: Path) -> None
 def test_hanggent_without_account_city_fails_without_inventing_geometry(tmp_path: Path) -> None:
     path = tmp_path / "missing-city.toml"
     path.write_text(
-        '[marketplace.facebook]\n[user.me]\nnotify_with = []\n'
+        "[marketplace.facebook]\n[user.me]\nnotify_with = []\n"
         '[item.hanggent_u8_w6]\nsearch_phrases = ["Tesla"]\n'
-        'marketplace = "facebook"\nsearch_region = "can"\n', encoding="utf-8"
+        'marketplace = "facebook"\nsearch_region = "can"\n',
+        encoding="utf-8",
     )
     with pytest.raises(ValueError, match="No search_city"):
         Config([path])
@@ -120,9 +128,14 @@ def test_hanggent_without_account_city_fails_without_inventing_geometry(tmp_path
 
 def test_city_currency_conversion_does_not_leak_into_next_city() -> None:
     item = FacebookItemConfig(
-        name="vehicle", marketplace="facebook", search_phrases=["Tesla"],
-        search_city=["vancouver", "houston"], radius=[10, 100], currency=["CAD", "USD"],
-        min_price="10000 CAD", max_price="40000 CAD",
+        name="vehicle",
+        marketplace="facebook",
+        search_phrases=["Tesla"],
+        search_city=["vancouver", "houston"],
+        radius=[10, 100],
+        currency=["CAD", "USD"],
+        min_price="10000 CAD",
+        max_price="40000 CAD",
     )
     with patch.object(facebook, "CurrencyConverter") as converter:
         converter.return_value.convert.side_effect = lambda amount, source, target: amount // 2
@@ -136,11 +149,19 @@ def test_city_currency_conversion_does_not_leak_into_next_city() -> None:
 @pytest.mark.parametrize("category", [None, "vehicles", "free"])
 def test_each_city_and_phrase_has_its_own_query_options(category: str | None) -> None:
     item = FacebookItemConfig(
-        name="vehicle", marketplace="facebook", search_phrases=["Tesla Model 3", "Tesla Model Y"],
-        search_city=["vancouver", "calgary"], radius=[10, 100],
-        min_price="10000", max_price="40000", category=category,
-        condition=["used_good"], date_listed=[7], sort_by="new",
-        delivery_method=["local_pick_up"], availability=["in"],
+        name="vehicle",
+        marketplace="facebook",
+        search_phrases=["Tesla Model 3", "Tesla Model Y"],
+        search_city=["vancouver", "calgary"],
+        radius=[10, 100],
+        min_price="10000",
+        max_price="40000",
+        category=category,
+        condition=["used_good"],
+        date_listed=[7],
+        sort_by="new",
+        delivery_method=["local_pick_up"],
+        availability=["in"],
     )
     urls = search_urls(item, FacebookMarketplaceConfig(name="facebook"))
     assert len(urls) == 4

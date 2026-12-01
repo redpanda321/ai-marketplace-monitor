@@ -440,6 +440,7 @@ class FacebookMarketplace(Marketplace):
         sort_by = item_config.sort_by or self.config.sort_by
         if sort_by and sort_by != SortBy.SUGGESTED.value:
             options.append(f"sortBy={SORT_BY_PARAM[sort_by]}")
+        common_options = tuple(options)
 
         # search multiple keywords and cities
         # there is a small chance that search by different keywords and city will return the same items.
@@ -464,11 +465,9 @@ class FacebookMarketplace(Marketplace):
             repeat(None) if currencies is None else currencies,
         ):
             marketplace_url = f"https://www.facebook.com/marketplace/{city}/search?"
+            options = list(common_options)
 
             if radius:
-                # avoid specifying radius more than once
-                if options and options[-1].startswith("radius"):
-                    options.pop()
                 options.append(f"radius={radius}")
 
             max_price = item_config.max_price or self.config.max_price
