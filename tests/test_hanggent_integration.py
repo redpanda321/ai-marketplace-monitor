@@ -46,7 +46,9 @@ def test_namespaced_watch_round_trip_preserves_credentials(tmp_path: Path) -> No
     assert "max_price = 50000" in content
     parsed = Config([config_file])
     assert parsed.marketplace["facebook"].username == "owner@example.com"
-    assert parsed.item["hanggent_u7_w12"].search_region == ["can"]
+    assert parsed.item["hanggent_u7_w12"].search_region is None
+    assert parsed.item["hanggent_u7_w12"].search_city == ["burnaby"]
+    assert parsed.item["hanggent_u7_w12"].currency == ["CAD"]
     assert parsed.ai["openai"].model == "gpt-4o"
 
     integration.delete("hanggent_u7_w12")

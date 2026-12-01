@@ -1,3 +1,4 @@
+import re
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
@@ -201,11 +202,32 @@ class Config(Generic[TAIConfig, TItemConfig, TMarketplaceConfig]):
                     "marketplace" not in item_config
                     or item_config["marketplace"] == marketplace_name
                 ):
+                    item_fields = {x: y for x, y in item_config.items() if x != "marketplace"}
+                    country = item_fields.get("search_region")
+                    if isinstance(country, list) and len(country) == 1:
+                        country = country[0]
+                    if (
+                        marketplace_class is FacebookMarketplace
+                        and re.fullmatch(r"hanggent_u[1-9][0-9]*_w[1-9][0-9]*", item_name)
+                        and country in ("can", "usa")
+                    ):
+                        # This reserved namespace stores country as legacy metadata;
+                        # Hanggent Facebook watches share the account's search geometry.
+                        account = self.marketplace[marketplace_name]
+                        item_fields.update(
+                            search_region=None,
+                            search_city=account.search_city,
+                            city_name=account.city_name,
+                            radius=account.radius,
+                            currency=("CAD" if country == "can" else "USD")
+                            if account.search_city
+                            else None,
+                        )
                     # use the first available marketplace
                     self.item[item_name] = marketplace_class.get_item_config(
                         name=item_name,
                         marketplace=marketplace_name,
-                        **{x: y for x, y in item_config.items() if x != "marketplace"},
+                        **item_fields,
                     )
                     break
 

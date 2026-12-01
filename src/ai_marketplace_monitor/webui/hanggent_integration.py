@@ -27,6 +27,8 @@ WATCH_KEY_RE = re.compile(r"^hanggent_u([1-9][0-9]*)_w[1-9][0-9]*$")
 
 @dataclass(frozen=True)
 class HanggentWatch:
+    """Watch country selects currency; the shared account owns Facebook search geometry."""
+
     search_phrases: list[str]
     search_region: str
     search_interval: str = "60m"
