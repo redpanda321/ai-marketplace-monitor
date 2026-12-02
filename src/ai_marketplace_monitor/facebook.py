@@ -86,24 +86,50 @@ def apply_vehicle_evidence(listing: Listing, detail_text: str, region: str | Non
                 "listing_detail",
             )
             add("mileage_original", mileage, "listing_detail")
-    detail_price = label("Price|Asking price")
-    raw_price = detail_price or listing.raw_price or listing.price
-    listing.raw_price = raw_price
-    lower = raw_price.lower()
-    amount_match = re.search(r"\d[\d,]*(?:\.\d+)?", raw_price)
-    amount = float(amount_match.group().replace(",", "")) if amount_match else None
-    if re.search(r"deposit|down\s*payment|\bdown\b", lower):
-        kind = "deposit"
-    elif re.search(
-        r"/\s*(?:mo|month|week)|per\s+(?:mo|month|week)|monthly|(?:bi[- ]?)?weekly|financ", lower
+    qualifier = (
+        r"/\s*(?:month|mo|week)s?|per\s+(?:month|mo|week)s?|monthly|"
+        r"(?:bi[- ]?)?weekly|financing|deposit|down\s*payment|down"
+    )
+    price_match = re.search(
+        rf"(?im)^\s*(?P<label>Price|Asking price|Full price|Cash price|Total price)"
+        rf"\s*(?::[ \t]*(?:\n[ \t]*)?|\n[ \t]*)(?P<quote>[^\n]+(?:\n[ \t]*(?:{qualifier})[ \t]*(?=\n|$))*)",
+        detail_text,
+    )
+    detail_price = price_match.group("quote").strip() if price_match else None
+
+    def classify_price(quote: str) -> tuple[str, float | None]:
+        amount_match = re.search(r"\d[\d,]*(?:\.\d+)?", quote)
+        amount = float(amount_match.group().replace(",", "")) if amount_match else None
+        if re.search(r"deposit|down\s*payment|\bdown\b", quote, re.I):
+            return "deposit", amount
+        if re.search(
+            r"/\s*(?:mo|month|week)|per\s+(?:mo|month|week)|monthly|(?:bi[- ]?)?weekly|financ",
+            quote,
+            re.I,
+        ):
+            return "financing", amount
+        if amount is not None:
+            return ("placeholder" if amount <= 1 else "whole_price"), amount
+        return "unknown", None
+
+    card_price = listing.raw_price or listing.price
+    card_kind, _ = classify_price(card_price)
+    raw_price = detail_price or card_price
+    kind, amount = classify_price(raw_price)
+    explicit_whole = price_match and re.search(
+        r"\b(?:full|cash|total)\s+price\b", price_match.group("label") + " " + raw_price, re.I
+    )
+    if (
+        detail_price
+        and kind == "whole_price"
+        and card_kind in ("financing", "deposit", "placeholder")
+        and not explicit_whole
     ):
-        kind = "financing"
-    elif amount is not None and amount <= 1:
-        kind = "placeholder"
-    elif amount is not None:
-        kind = "whole_price"
-    else:
-        kind = "unknown"
+        # A bare amount cannot resolve a card's payment/deposit/placeholder quote.
+        detail_price = None
+        raw_price = card_price
+        kind, amount = classify_price(raw_price)
+    listing.raw_price = raw_price
     listing.price_type = kind
     price_source = "listing_detail" if detail_price else "listing_card"
     add("price_type", kind, price_source)
@@ -677,7 +703,9 @@ class FacebookMarketplace(Marketplace):
                 if strict:
                     result_page.source_access_check = self.assert_source_access
                     found_listings, query_coverage = result_page.collect_bounded(
-                        deadline=started + 120, max_results=500 - len(found)
+                        deadline=started + 120,
+                        max_results=500 - len(found),
+                        seen_urls=set(found),
                     )
                     query_coverage.update(
                         city=city,
@@ -951,10 +979,15 @@ class FacebookSearchResultPage(WebPage):
         return None
 
     def collect_bounded(
-        self, deadline: float | None = None, max_results: int = 500
+        self,
+        deadline: float | None = None,
+        max_results: int = 500,
+        seen_urls: set[str] | None = None,
     ) -> tuple[list[Listing], dict]:
         deadline = deadline or time.monotonic() + 120
+        seen_urls = seen_urls or set()
         found: dict[str, Listing] = {}
+        new: dict[str, Listing] = {}
         failed = 0
         discovered = 0
         stop = "scroll_budget"
@@ -977,7 +1010,10 @@ class FacebookSearchResultPage(WebPage):
                 stop = "parse_failure"
                 break
             for listing in batch:
-                found.setdefault(listing.post_url.split("?")[0], listing)
+                url = listing.post_url.split("?")[0]
+                found.setdefault(url, listing)
+                if url not in seen_urls and len(new) < max_results:
+                    new.setdefault(url, listing)
             try:
                 marker = self.source_end_marker()
             except Exception:
@@ -987,7 +1023,7 @@ class FacebookSearchResultPage(WebPage):
             if marker == "verified_zero" and found:
                 stop = "conflicting_end_marker"
                 break
-            if len(found) >= max_results:
+            if len(new) >= max_results:
                 stop = "result_budget"
                 break
             if marker:
@@ -1008,9 +1044,9 @@ class FacebookSearchResultPage(WebPage):
                 stop = "scroll_failure"
                 break
         # URL parameters are requested geometry, never proof Facebook applied them.
-        return list(found.values())[:max_results], {
+        return list(new.values()), {
             "discovered_count": discovered,
-            "unique_count": min(len(found), max_results),
+            "unique_count": len(found),
             "parsed_count": len(found),
             "parse_failed_count": failed,
             "scroll_rounds": rounds,

@@ -36,6 +36,211 @@ def card(identifier: str = "123") -> Listing:
     )
 
 
+def strict_market(monkeypatch: pytest.MonkeyPatch, text: str) -> facebook.FacebookMarketplace:
+    market = facebook.FacebookMarketplace("facebook", None)
+
+    def visit(url: str, **kwargs: Any) -> SimpleNamespace:
+        market.page.url = url
+        return SimpleNamespace(status=200)
+
+    market.page = SimpleNamespace(
+        url="",
+        goto=visit,
+        evaluate=lambda _: None,
+        wait_for_timeout=lambda _: None,
+        context=SimpleNamespace(storage_state=lambda: {}),
+        locator=lambda selector: SimpleNamespace(inner_text=lambda **kwargs: text),
+    )
+    market.config = facebook.FacebookMarketplaceConfig(name="facebook")
+    market.translator = lambda x: x
+    market.require_verified_session = True
+    monkeypatch.setattr(facebook, "verify_facebook_session", lambda page: None)
+    monkeypatch.setattr(facebook.time, "sleep", lambda _: None)
+    return market
+
+
+def monitor_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    market: facebook.FacebookMarketplace,
+    phrases: list[str],
+) -> list[dict]:
+    item = facebook.FacebookItemConfig(
+        name="hanggent_u8_w6",
+        marketplace="facebook",
+        search_city="vancouver",
+        currency="CAD",
+        search_phrases=phrases,
+    )
+    monkeypatch.setattr(market, "configure", lambda *args, **kwargs: None)
+    monkeypatch.setitem(monitor_module.supported_marketplaces, "facebook", lambda *args: market)
+    monkeypatch.setattr(
+        monitor_module, "KeyboardMonitor", lambda: SimpleNamespace(start=lambda: None)
+    )
+    monitor = monitor_module.MarketplaceMonitor.__new__(monitor_module.MarketplaceMonitor)
+    monitor.config = SimpleNamespace(
+        item={item.name: item}, marketplace={"facebook": market.config}
+    )
+    monitor.active_marketplaces = {}
+    monitor.logger = None
+    monitor.load_config_file = lambda: None
+    monitor._launch_browser = lambda: None
+    monitor._select_translator = lambda language: None
+    return monitor.run_item_once(item.name, collect_only=True)
+
+
+@pytest.mark.parametrize("duplicate_viewport", [False, True])
+def test_actual_search_budget_counts_new_urls_across_queries(
+    monkeypatch: pytest.MonkeyPatch, duplicate_viewport: bool
+) -> None:
+    market = strict_market(monkeypatch, "")
+    first = [card(str(i)) for i in range(300)]
+    repeated = [card(str(i)) for i in range(200)]
+    for row in repeated:
+        row.post_url += "?ref=second-query"
+    new = [card(str(i)) for i in range(300, 500)]
+    batches = iter(
+        [first, repeated, repeated + new] if duplicate_viewport else [first, repeated + new]
+    )
+    markers = iter(
+        ["end_of_results", None, "end_of_results"]
+        if duplicate_viewport
+        else ["end_of_results"] * 2
+    )
+    monkeypatch.setattr(facebook.FacebookSearchResultPage, "get_listings", lambda _: next(batches))
+    monkeypatch.setattr(
+        facebook.FacebookSearchResultPage, "source_end_marker", lambda _: next(markers)
+    )
+    rows = monitor_rows(monkeypatch, market, ["Tesla", "Model 3"])
+    assert len(rows) == 500
+    assert len({row["url"].split("?")[0] for row in rows}) == 500
+    assert market.search_coverage["unique_count"] == 500
+    assert market.search_coverage["queries"][1]["unique_count"] == 400
+    assert market.search_coverage["queries"][1]["parsed_count"] == 400
+    assert market.search_coverage["queries"][1]["discovered_count"] == (
+        600 if duplicate_viewport else 400
+    )
+    assert market.search_coverage["status"] == "partial"
+
+
+@pytest.mark.parametrize("growing", [False, True])
+def test_global_duplicates_retain_no_growth_and_scroll_bounds(
+    monkeypatch: pytest.MonkeyPatch, growing: bool
+) -> None:
+    strict_market(monkeypatch, "")
+    result = facebook.FacebookSearchResultPage(
+        SimpleNamespace(evaluate=lambda _: None, wait_for_timeout=lambda _: None),
+        lambda x: x,
+        None,
+    )
+    calls = []
+
+    def batch() -> list[Listing]:
+        calls.append(True)
+        return [card(str(i)) for i in range(len(calls) if growing else 1)]
+
+    monkeypatch.setattr(result, "get_listings", batch)
+    monkeypatch.setattr(result, "source_end_marker", lambda: None)
+    rows, coverage = result.collect_bounded(
+        seen_urls={card(str(i)).post_url for i in range(10)}, max_results=1
+    )
+    assert rows == []
+    assert len(calls) == (8 if growing else 2)
+    assert coverage["stop_reason"] == ("scroll_budget" if growing else "no_growth")
+    assert not coverage["coverage_complete"]
+    assert coverage["observed_scope_status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "card_quote,detail_quote,kind,raw_quote,price,source",
+    [
+        ("CA$500/month", "CA$500\n/month", "financing", "CA$500\n/month", None, "listing_detail"),
+        ("CA$125/week", "CA$125\n/week", "financing", "CA$125\n/week", None, "listing_detail"),
+        (
+            "CA$500/month",
+            "CA$500\nmonthly",
+            "financing",
+            "CA$500\nmonthly",
+            None,
+            "listing_detail",
+        ),
+        (
+            "CA$1000 downpayment",
+            "CA$1000\ndown payment",
+            "deposit",
+            "CA$1000\ndown payment",
+            None,
+            "listing_detail",
+        ),
+        ("CA$500/month", "CA$500", "financing", "CA$500/month", None, "listing_card"),
+        ("CA$1000 deposit", "CA$1000", "deposit", "CA$1000 deposit", None, "listing_card"),
+        ("Contact seller", "CA$25000", "whole_price", "CA$25000", 25000, "listing_detail"),
+        ("CA$1", "CA$500", "placeholder", "CA$1", None, "listing_card"),
+        (
+            "CA$500/month",
+            "CA$25000 full price",
+            "whole_price",
+            "CA$25000 full price",
+            25000,
+            "listing_detail",
+        ),
+        ("CA$25000", "CA$24000", "whole_price", "CA$24000", 24000, "listing_detail"),
+    ],
+)
+def test_actual_search_monitor_preserves_price_qualifiers(
+    monkeypatch: pytest.MonkeyPatch,
+    card_quote: str,
+    detail_quote: str,
+    kind: str,
+    raw_quote: str,
+    price: int | None,
+    source: str,
+) -> None:
+    text = (
+        "Year: 2021\nMake: Tesla\nModel: Model 3\nDrivetrain: AWD\nMileage: 40000 km\n"
+        f"Price: {detail_quote}\nDescription: financing and deposits available from other dealers"
+    )
+    market = strict_market(monkeypatch, text)
+    row = card()
+    row.raw_price = card_quote
+    monkeypatch.setattr(facebook.FacebookSearchResultPage, "get_listings", lambda _: [row])
+    monkeypatch.setattr(
+        facebook.FacebookSearchResultPage, "source_end_marker", lambda _: "end_of_results"
+    )
+    (emitted,) = monitor_rows(monkeypatch, market, ["Tesla"])
+    assert emitted["price"] == price
+    assert emitted["price_type"] == kind
+    assert emitted["raw_price"] == raw_quote
+    assert emitted["field_evidence"]["price_type"]["source"] == source
+    assert emitted["detail_status"] == ("verified" if price is not None else "partial")
+    assert emitted["currency"] == "CAD"
+    assert emitted["field_evidence"]["currency"]["source"] == source
+
+
+@pytest.mark.parametrize(
+    "label", ["Price:\n", "Price\n", "Full price: ", "Cash price: ", "Total price: "]
+)
+def test_actual_monitor_retains_explicit_whole_price_labels(
+    monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    market = strict_market(
+        monkeypatch,
+        "Year: 2021\nMake: Tesla\nModel: Model 3\nDrivetrain: AWD\nMileage: 40000 km\n"
+        f"{label}CA$25000\nDescription: monthly financing available elsewhere",
+    )
+    row = card()
+    row.raw_price = "CA$500/month" if "price" in label else "Contact seller"
+    monkeypatch.setattr(facebook.FacebookSearchResultPage, "get_listings", lambda _: [row])
+    monkeypatch.setattr(
+        facebook.FacebookSearchResultPage, "source_end_marker", lambda _: "end_of_results"
+    )
+    (emitted,) = monitor_rows(monkeypatch, market, ["Tesla"])
+    assert emitted["price"] == 25000
+    assert emitted["raw_price"] == "CA$25000"
+    assert emitted["price_type"] == "whole_price"
+    assert emitted["detail_status"] == "verified"
+    assert emitted["field_evidence"]["currency"]["source"] == "listing_detail"
+
+
 def test_watch_geometry_is_independent_and_legacy_account_fallback_survives(
     tmp_path: Path,
 ) -> None:
