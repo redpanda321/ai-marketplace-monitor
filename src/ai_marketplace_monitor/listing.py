@@ -1,5 +1,5 @@
-from dataclasses import asdict, dataclass
-from typing import Optional, Tuple, Type
+from dataclasses import asdict, dataclass, field
+from typing import Any, Optional, Tuple, Type
 
 from diskcache import Cache  # type: ignore
 
@@ -20,6 +20,17 @@ class Listing:
     seller: str
     condition: str
     description: str
+    field_evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
+    detail_status: str | None = None
+    price_type: str | None = None
+    raw_price: str | None = None
+    currency: str | None = None
+    make: str | None = None
+    model: str | None = None
+    year: int | None = None
+    drivetrain: str | None = None
+    mileage_km: float | None = None
+    mileage_original: str | None = None
 
     @property
     def content(self: "Listing") -> Tuple[str, str, str]:
@@ -33,7 +44,19 @@ class Listing:
             {
                 x: (y.split("?")[0] if x == "post_url" else y)
                 for x, y in asdict(self).items()
-                if x != "image"
+                if x
+                in (
+                    "marketplace",
+                    "name",
+                    "id",
+                    "title",
+                    "price",
+                    "post_url",
+                    "location",
+                    "seller",
+                    "condition",
+                    "description",
+                )
             }
         )
 

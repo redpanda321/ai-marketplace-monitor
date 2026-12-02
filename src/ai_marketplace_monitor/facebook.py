@@ -14,6 +14,7 @@ from currency_converter import CurrencyConverter  # type: ignore
 from playwright.sync_api import Browser, ElementHandle, Page  # type: ignore
 from rich.pretty import pretty_repr
 
+from .facebook_session import MARKETPLACE_URL, verify_facebook_session
 from .listing import Listing
 from .marketplace import ItemConfig, Marketplace, MarketplaceConfig, WebPage
 from .utils import (
@@ -28,6 +29,130 @@ from .utils import (
     hilight,
     is_substring,
 )
+
+
+def apply_vehicle_evidence(listing: Listing, detail_text: str, region: str | None) -> None:
+    """Read explicit rendered labels; title and regional inferences keep their provenance."""
+    observed = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    url = listing.post_url.split("?")[0]
+    evidence: dict[str, dict[str, Any]] = {}
+
+    def add(field: str, value: Any, source: str) -> None:
+        evidence[field] = {"value": value, "source": source, "url": url, "observed_at": observed}
+        if field != "price":
+            setattr(listing, field, value)
+
+    def label(names: str) -> str | None:
+        match = re.search(rf"(?im)^\s*(?:{names})\s*(?::\s*|\n\s*)([^\n]+)$", detail_text)
+        return match.group(1).strip() if match else None
+
+    year = label("Year|Model year")
+    if year and re.fullmatch(r"(?:19|20)\d{2}", year):
+        add("year", int(year), "listing_detail")
+    else:
+        inferred = re.search(r"\b((?:19|20)\d{2})\b", listing.title)
+        if inferred:
+            add("year", int(inferred.group(1)), "listing_title")
+    for field, names in (
+        ("make", "Make|Brand"),
+        ("model", "Model"),
+        ("drivetrain", "Drivetrain|Drive type"),
+    ):
+        value = label(names)
+        if value and len(value) <= 100:
+            if field == "drivetrain":
+                value = {
+                    "rear-wheel drive": "RWD",
+                    "rear wheel drive": "RWD",
+                    "all-wheel drive": "AWD",
+                    "all wheel drive": "AWD",
+                    "front-wheel drive": "FWD",
+                    "four-wheel drive": "4WD",
+                }.get(value.lower(), value.upper())
+                if value not in ("RWD", "AWD", "FWD", "4WD"):
+                    continue
+            add(field, value, "listing_detail")
+    mileage = label("Mileage|Odometer|Driven")
+    if mileage:
+        match = re.fullmatch(
+            r"([\d,]+(?:\.\d+)?)\s*(km|kilometers|kilometres|mi|miles)", mileage, re.I
+        )
+        if match:
+            amount = float(match.group(1).replace(",", ""))
+            unit = match.group(2).lower()
+            add(
+                "mileage_km",
+                round(amount * (1.609344 if unit in ("mi", "miles") else 1), 2),
+                "listing_detail",
+            )
+            add("mileage_original", mileage, "listing_detail")
+    qualifier = (
+        r"/\s*(?:month|mo|week)s?|per\s+(?:month|mo|week)s?|monthly|"
+        r"(?:bi[- ]?)?weekly|financing|deposit|down\s*payment|down"
+    )
+    price_match = re.search(
+        rf"(?im)^\s*(?P<label>Price|Asking price|Full price|Cash price|Total price)"
+        rf"\s*(?::[ \t]*(?:\n[ \t]*)?|\n[ \t]*)(?P<quote>[^\n]+(?:\n[ \t]*(?:{qualifier})[ \t]*(?=\n|$))*)",
+        detail_text,
+    )
+    detail_price = price_match.group("quote").strip() if price_match else None
+
+    def classify_price(quote: str) -> tuple[str, float | None]:
+        amount_match = re.search(r"\d[\d,]*(?:\.\d+)?", quote)
+        amount = float(amount_match.group().replace(",", "")) if amount_match else None
+        if re.search(r"deposit|down\s*payment|\bdown\b", quote, re.I):
+            return "deposit", amount
+        if re.search(
+            r"/\s*(?:mo|month|week)|per\s+(?:mo|month|week)|monthly|(?:bi[- ]?)?weekly|financ",
+            quote,
+            re.I,
+        ):
+            return "financing", amount
+        if amount is not None:
+            return ("placeholder" if amount <= 1 else "whole_price"), amount
+        return "unknown", None
+
+    card_price = listing.raw_price or listing.price
+    card_kind, _ = classify_price(card_price)
+    raw_price = detail_price or card_price
+    kind, amount = classify_price(raw_price)
+    explicit_whole = price_match and re.search(
+        r"\b(?:full|cash|total)\s+price\b", price_match.group("label") + " " + raw_price, re.I
+    )
+    if (
+        detail_price
+        and kind == "whole_price"
+        and card_kind in ("financing", "deposit", "placeholder")
+        and not explicit_whole
+    ):
+        # A bare amount cannot resolve a card's payment/deposit/placeholder quote.
+        detail_price = None
+        raw_price = card_price
+        kind, amount = classify_price(raw_price)
+    listing.raw_price = raw_price
+    listing.price_type = kind
+    price_source = "listing_detail" if detail_price else "listing_card"
+    add("price_type", kind, price_source)
+    if kind == "whole_price":
+        add("price", amount, price_source)
+    if detail_price:
+        listing.price = extract_price(detail_price)
+    currency = None
+    if re.search(r"CA\$|C\$|\bCAD\b", raw_price, re.I):
+        currency = "CAD"
+    elif re.search(r"US\$|\bUSD\b", raw_price, re.I):
+        currency = "USD"
+    if currency:
+        add("currency", currency, price_source)
+    elif "$" in raw_price and region in ("can", "usa"):
+        currency = "CAD" if region == "can" else "USD"
+        add("currency", currency, "search_region")
+    listing.currency = currency
+    listing.field_evidence = evidence
+    required = ("year", "make", "model", "drivetrain", "mileage_km", "price", "currency")
+    listing.detail_status = "partial" if detail_text else "unavailable"
+    if all(evidence.get(key, {}).get("source") == "listing_detail" for key in required):
+        listing.detail_status = "verified"
 
 
 class Condition(Enum):
@@ -309,7 +434,14 @@ class FacebookMarketplace(Marketplace):
     def login(self: "FacebookMarketplace") -> None:
         assert self.browser is not None
 
-        self.page = self.create_page(swap_proxy=True)
+        session_file = os.environ.get("AIMM_FACEBOOK_SESSION_FILE") or None
+        self.page = self.create_page(swap_proxy=True, storage_state=session_file)
+        if session_file:
+            self.page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=30000)
+            if verify_facebook_session(self.page) is None:
+                return
+            if not self.config.username or not self.config.password:
+                raise PermissionError("Marketplace saved session requires login")
 
         # Navigate to the URL, no timeout
         self.goto_url(self.initial_url)
@@ -384,6 +516,20 @@ class FacebookMarketplace(Marketplace):
             self.login()
             assert self.page is not None
 
+        strict = getattr(self, "require_verified_session", False)
+        detail_attempts = 0
+        started = time.monotonic()
+        if strict:
+            self.source_denied = False
+            if hasattr(self.page, "on"):
+                self.page.on("response", self.check_source_response)
+            self.search_coverage = {
+                "schema_version": 1,
+                "status": "partial",
+                "stop_reason": "scope_unverified",
+                "queries": [],
+            }
+
         options = []
 
         condition = item_config.condition or self.config.condition
@@ -432,6 +578,7 @@ class FacebookMarketplace(Marketplace):
         sort_by = item_config.sort_by or self.config.sort_by
         if sort_by and sort_by != SortBy.SUGGESTED.value:
             options.append(f"sortBy={SORT_BY_PARAM[sort_by]}")
+        common_options = tuple(options)
 
         # search multiple keywords and cities
         # there is a small chance that search by different keywords and city will return the same items.
@@ -456,11 +603,9 @@ class FacebookMarketplace(Marketplace):
             repeat(None) if currencies is None else currencies,
         ):
             marketplace_url = f"https://www.facebook.com/marketplace/{city}/search?"
+            options = list(common_options)
 
             if radius:
-                # avoid specifying radius more than once
-                if options and options[-1].startswith("radius"):
-                    options.pop()
                 options.append(f"radius={radius}")
 
             max_price = item_config.max_price or self.config.max_price
@@ -505,6 +650,30 @@ class FacebookMarketplace(Marketplace):
                     ]
 
             for search_phrase in item_config.search_phrases:
+                if strict and (len(found) >= 500 or time.monotonic() >= started + 120):
+                    self.search_coverage["queries"].append(
+                        {
+                            "city": city,
+                            "radius_km": radius,
+                            "query": search_phrase,
+                            "url": marketplace_url
+                            + "&".join([f"query={quote(search_phrase)}", *options]),
+                            "requested_scope": {"city": city, "radius_km": radius},
+                            "scope_verification": "unverified",
+                            "scope_verified": False,
+                            "observed_scope_status": "unknown",
+                            "coverage_complete": False,
+                            "discovered_count": 0,
+                            "unique_count": 0,
+                            "parsed_count": 0,
+                            "parse_failed_count": 0,
+                            "detail_verified_count": 0,
+                            "detail_failed_count": 0,
+                            "scroll_rounds": 0,
+                            "stop_reason": "result_budget" if len(found) >= 500 else "time_budget",
+                        }
+                    )
+                    continue
                 if self.logger:
                     self.logger.info(
                         f"""{hilight("[Search]", "info")} Searching {item_config.marketplace} for """
@@ -512,13 +681,48 @@ class FacebookMarketplace(Marketplace):
                         + (f" with radius={radius}" if radius else " with default radius")
                     )
 
-                self.goto_url(
-                    marketplace_url + "&".join([f"query={quote(search_phrase)}", *options])
+                search_url = marketplace_url + "&".join(
+                    [f"query={quote(search_phrase)}", *options]
                 )
+                if strict:
+                    self.goto_verified_url(search_url)
+                else:
+                    self.goto_url(search_url)
 
-                found_listings = FacebookSearchResultPage(
-                    self.page, self.translator, self.logger
-                ).get_listings()
+                strict = getattr(self, "require_verified_session", False)
+                if strict:
+                    if verify_facebook_session(self.page) is not None:
+                        raise PermissionError("Marketplace session is not verified")
+                    self.verified_session_candidate = {
+                        "schema_version": 1,
+                        "verified_at": time.time(),
+                        "storage_state": self.page.context.storage_state(),
+                    }
+                result_page = FacebookSearchResultPage(self.page, self.translator, self.logger)
+                result_page.strict_receipt = strict
+                if strict:
+                    result_page.source_access_check = self.assert_source_access
+                    found_listings, query_coverage = result_page.collect_bounded(
+                        deadline=started + 120,
+                        max_results=500 - len(found),
+                        seen_urls=set(found),
+                    )
+                    query_coverage.update(
+                        city=city,
+                        radius_km=radius,
+                        query=search_phrase,
+                        url=search_url,
+                        detail_verified_count=0,
+                        detail_failed_count=0,
+                        requested_scope={"city": city, "radius_km": radius},
+                        scope_verification="unverified",
+                        scope_verified=False,
+                    )
+                    self.search_coverage["queries"].append(query_coverage)
+                else:
+                    found_listings = result_page.get_listings()
+                if strict:
+                    self.session_verified = True
                 time.sleep(5)
                 if self.logger:
                     self.logger.error(
@@ -536,6 +740,34 @@ class FacebookMarketplace(Marketplace):
                         return
                     counter.increment(CounterItem.LISTING_EXAMINED, item_config.name)
                     found[listing.post_url.split("?")[0]] = True
+                    if strict:
+                        listing.name = item_config.name
+                        region = (
+                            "can" if currency == "CAD" else "usa" if currency == "USD" else None
+                        )
+                        if detail_attempts >= 30 or time.monotonic() >= started + 120:
+                            apply_vehicle_evidence(listing, "", region)
+                            query_coverage["detail_failed_count"] += 1
+                            query_coverage["stop_reason"] = "detail_budget"
+                        else:
+                            detail_attempts += 1
+                            try:
+                                self.goto_verified_url(listing.post_url)
+                                # Read original rendered DOM before any presentation transform.
+                                text = self.page.locator('[role="main"]').inner_text(timeout=5000)
+                                self.assert_source_access()
+                                apply_vehicle_evidence(listing, text, region)
+                                if listing.detail_status == "verified":
+                                    query_coverage["detail_verified_count"] += 1
+                                else:
+                                    query_coverage["detail_failed_count"] += 1
+                            except PermissionError:
+                                raise
+                            except Exception:
+                                apply_vehicle_evidence(listing, "", region)
+                                query_coverage["detail_failed_count"] += 1
+                        yield listing
+                        continue
                     # filter by title and location; skip keyword filtering since we do not have description yet.
                     if not self.check_listing(listing, item_config, description_available=False):
                         counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
@@ -583,6 +815,60 @@ class FacebookMarketplace(Marketplace):
                         yield listing
                     else:
                         counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
+
+        if strict:
+            self.assert_source_access()
+            queries = self.search_coverage["queries"]
+            for key in (
+                "discovered_count",
+                "parsed_count",
+                "parse_failed_count",
+                "detail_verified_count",
+                "detail_failed_count",
+                "scroll_rounds",
+            ):
+                self.search_coverage[key] = sum(query[key] for query in queries)
+            self.search_coverage["unique_count"] = len(found)
+            self.search_coverage["stop_reason"] = next(
+                (
+                    q["stop_reason"]
+                    for q in queries
+                    if q["stop_reason"] not in ("end_of_results", "verified_zero")
+                ),
+                "scope_unverified",
+            )
+
+    def check_source_response(self, response: Any) -> None:
+        if response.status in (403, 429) and re.match(
+            r"^https://(?:[a-z0-9-]+\.)*facebook\.com/", response.url
+        ):
+            self.source_denied = True
+
+    def assert_source_access(self) -> None:
+        if getattr(self, "source_denied", False):
+            raise PermissionError("Marketplace access blocked or rate limited")
+
+    def goto_verified_url(self, url: str) -> None:
+        """One attempt only. Rate limits and challenges stop the entire source run."""
+        if not re.match(r"^https://www\.facebook\.com/marketplace/", url):
+            raise ValueError("Source navigation target is not Marketplace")
+        assert self.page is not None
+        self.assert_source_access()
+        response = self.page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        if response is not None and response.status in (403, 429):
+            raise PermissionError("Marketplace access blocked or rate limited")
+        if verify_facebook_session(self.page) is not None:
+            raise PermissionError("Marketplace session is not verified")
+        self.assert_source_access()
+        requested = re.fullmatch(
+            r"https://www\.facebook\.com/marketplace/item/([0-9]+)/?(?:\?.*)?", url
+        )
+        if requested:
+            actual = re.fullmatch(
+                r"https://www\.facebook\.com/marketplace/item/([0-9]+)/?(?:\?.*)?", self.page.url
+            )
+            if actual is None or actual.group(1) != requested.group(1):
+                raise ValueError("Source redirected away from the requested listing")
 
     def get_listing_details(
         self: "FacebookMarketplace",
@@ -683,6 +969,93 @@ class FacebookMarketplace(Marketplace):
 
 
 class FacebookSearchResultPage(WebPage):
+    def source_end_marker(self) -> str | None:
+        if self.page.get_by_text(re.compile(r"^No results found$", re.I)).count():
+            return "verified_zero"
+        if self.page.get_by_text(
+            re.compile(r"^(?:End of results|No more results)$", re.I)
+        ).count():
+            return "end_of_results"
+        return None
+
+    def collect_bounded(
+        self,
+        deadline: float | None = None,
+        max_results: int = 500,
+        seen_urls: set[str] | None = None,
+    ) -> tuple[list[Listing], dict]:
+        deadline = deadline or time.monotonic() + 120
+        seen_urls = seen_urls or set()
+        found: dict[str, Listing] = {}
+        new: dict[str, Listing] = {}
+        failed = 0
+        discovered = 0
+        stop = "scroll_budget"
+        rounds = 0
+        for _ in range(8):
+            getattr(self, "source_access_check", lambda: None)()
+            if time.monotonic() >= deadline:
+                stop = "time_budget"
+                break
+            rounds += 1
+            previous = len(found)
+            try:
+                batch = self.get_listings()
+                failed += getattr(self, "parse_failed_count", 0)
+                discovered += getattr(self, "discovered_count", len(batch))
+            except PermissionError:
+                raise
+            except Exception:
+                failed += 1
+                stop = "parse_failure"
+                break
+            for listing in batch:
+                url = listing.post_url.split("?")[0]
+                found.setdefault(url, listing)
+                if url not in seen_urls and len(new) < max_results:
+                    new.setdefault(url, listing)
+            try:
+                marker = self.source_end_marker()
+            except Exception:
+                failed += 1
+                stop = "parse_failure"
+                break
+            if marker == "verified_zero" and found:
+                stop = "conflicting_end_marker"
+                break
+            if len(new) >= max_results:
+                stop = "result_budget"
+                break
+            if marker:
+                stop = marker if not failed else "parse_failure"
+                break
+            if len(found) == previous:
+                stop = "no_growth"
+                break
+            try:
+                self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                self.page.wait_for_timeout(500)
+                getattr(self, "source_access_check", lambda: None)()
+                if verify_facebook_session(self.page) is not None:
+                    raise PermissionError("Marketplace session is not verified")
+            except PermissionError:
+                raise
+            except Exception:
+                stop = "scroll_failure"
+                break
+        # URL parameters are requested geometry, never proof Facebook applied them.
+        return list(new.values()), {
+            "discovered_count": discovered,
+            "unique_count": len(found),
+            "parsed_count": len(found),
+            "parse_failed_count": failed,
+            "scroll_rounds": rounds,
+            "stop_reason": stop,
+            "coverage_complete": False,
+            "observed_scope_status": "unknown",
+            "scope_verified": False,
+        }
+
     def _get_listings_elements_by_children_counts(self: "FacebookSearchResultPage"):
         parent: ElementHandle | None = self.page.locator("img").first.element_handle()
         # look for parent of parent until it has more than 10 children
@@ -701,6 +1074,7 @@ class FacebookSearchResultPage(WebPage):
                 valid_listings.append(listing)
         except Exception as e:
             # this error should be tolerated
+            self.parse_failed_count = getattr(self, "parse_failed_count", 0) + 1
             if self.logger:
                 self.logger.debug(
                     f"{hilight('[Retrieve]', 'fail')} Some grid item cannot be read: {e}"
@@ -726,6 +1100,7 @@ class FacebookSearchResultPage(WebPage):
                 valid_listings.append(listing.element_handle())
         except Exception as e:
             # this error should be tolerated
+            self.parse_failed_count = getattr(self, "parse_failed_count", 0) + 1
             if self.logger:
                 self.logger.debug(
                     f"{hilight('[Retrieve]', 'fail')} Some grid item cannot be read: {e}"
@@ -733,14 +1108,25 @@ class FacebookSearchResultPage(WebPage):
         return valid_listings
 
     def get_listings(self: "FacebookSearchResultPage") -> List[Listing]:
+        self.parse_failed_count = 0
+        self.discovered_count = 0
         # if no result is found
         btn = self.page.locator(f"""span:has-text('{self.translator("Browse Marketplace")}')""")
         if btn.count() > 0:
+            if (
+                getattr(self, "strict_receipt", False)
+                and not self.page.get_by_text(
+                    re.compile(re.escape(self.translator("No results found")), re.IGNORECASE)
+                ).count()
+            ):
+                raise ValueError("Source empty-result marker was not verified")
             if self.logger:
                 msg = self._parent_with_cond(
                     btn.first,
-                    lambda x: len(x) == 3
-                    and self.translator("Browse Marketplace") in (x[-1].text_content() or ""),
+                    lambda x: (
+                        len(x) == 3
+                        and self.translator("Browse Marketplace") in (x[-1].text_content() or "")
+                    ),
                     1,
                 )
                 self.logger.info(f"{hilight('[Retrieve]', 'dim')} {msg}")
@@ -755,6 +1141,8 @@ class FacebookSearchResultPage(WebPage):
         except KeyboardInterrupt:
             raise
         except Exception as e:
+            if getattr(self, "strict_receipt", False):
+                raise ValueError("Source search layout could not be verified") from e
             filename = datetime.datetime.now().strftime("debug_%Y%m%d_%H%M%S.html")
             if self.logger:
                 self.logger.error(
@@ -765,16 +1153,19 @@ class FacebookSearchResultPage(WebPage):
             return []
 
         listings: List[Listing] = []
+        self.discovered_count = len(valid_listings)
         for idx, listing in enumerate(valid_listings):
             try:
                 atag = listing.query_selector(
                     ":scope > :first-child > :first-child > :first-child > :first-child > :first-child > :first-child > :first-child > :first-child"
                 )
                 if not atag:
+                    self.parse_failed_count += 1
                     continue
                 post_url = atag.get_attribute("href") or ""
                 details_divs = atag.query_selector_all(":scope > :first-child > div")
                 if not details_divs:
+                    self.parse_failed_count += 1
                     continue
                 details = details_divs[1]
                 divs = details.query_selector_all(":scope > div")
@@ -790,6 +1181,15 @@ class FacebookSearchResultPage(WebPage):
 
                 if post_url.startswith("/"):
                     post_url = f"https://www.facebook.com{post_url}"
+                if getattr(self, "strict_receipt", False):
+                    matched = re.fullmatch(
+                        r"https://www\.facebook\.com/marketplace/item/([0-9]+)/?(?:\?.*)?",
+                        post_url,
+                    )
+                    if not matched:
+                        self.parse_failed_count += 1
+                        continue
+                    post_url = f"https://www.facebook.com/marketplace/item/{matched.group(1)}/"
 
                 if image.startswith("/"):
                     image = f"https://www.facebook.com{image}"
@@ -802,6 +1202,7 @@ class FacebookSearchResultPage(WebPage):
                         title=title,
                         image=image,
                         price=price,
+                        raw_price=raw_price,
                         # all the ?referral_code&referral_sotry_type etc
                         # could be helpful for live navigation, but will be stripped
                         # for caching item details.
@@ -815,11 +1216,14 @@ class FacebookSearchResultPage(WebPage):
             except KeyboardInterrupt:
                 raise
             except Exception as e:
+                self.parse_failed_count += 1
                 if self.logger:
                     self.logger.error(
                         f"{hilight('[Retrieve]', 'fail')} Failed to parse search results {idx + 1} listing: {e}"
                     )
                 continue
+        if getattr(self, "strict_receipt", False) and not listings:
+            raise ValueError("Source returned no verifiable listings or empty-result marker")
         return listings
 
 
@@ -995,8 +1399,9 @@ class FacebookRegularItemPage(FacebookItemPage):
 
             result = self._parent_with_cond(
                 condition_element,
-                lambda x: len(x) >= 2
-                and self.translator("Condition") in (x[0].text_content() or ""),
+                lambda x: (
+                    len(x) >= 2 and self.translator("Condition") in (x[0].text_content() or "")
+                ),
                 1,
             )
             return result
@@ -1017,8 +1422,10 @@ class FacebookRegularItemPage(FacebookItemPage):
             )
             return self._parent_with_cond(
                 approximate_element,
-                lambda x: len(x) == 2
-                and self.translator("Location is approximate") in (x[1].text_content() or ""),
+                lambda x: (
+                    len(x) == 2
+                    and self.translator("Location is approximate") in (x[1].text_content() or "")
+                ),
                 0,
             )
         except KeyboardInterrupt:
@@ -1203,9 +1610,11 @@ class FacebookAutoItemWithAboutAndDescriptionPage(FacebookRegularItemPage):
                 about_element,
                 # find an array of elements with the first one being "About this vehicle"
                 # and the second child has actual content (not just whitespace)
-                lambda x: len(x) > 1
-                and self.translator("About this vehicle") in (x[0].text_content() or "")
-                and (x[1].text_content() or "").replace("\xa0", "").strip(),
+                lambda x: (
+                    len(x) > 1
+                    and self.translator("About this vehicle") in (x[0].text_content() or "")
+                    and (x[1].text_content() or "").replace("\xa0", "").strip()
+                ),
                 # Extract all texts, using inner_text to preserve line breaks, and add emojis
                 lambda x: _add_vehicle_emojis(
                     "\n".join([child.inner_text() or "" for child in x])
@@ -1229,16 +1638,20 @@ class FacebookAutoItemWithAboutAndDescriptionPage(FacebookRegularItemPage):
                 description_header,
                 # find an array of elements with the first one being "Seller's description"
                 # and the second child has actual content (not just whitespace)
-                lambda x: len(x) > 1
-                and self.translator("Seller's description") in (x[0].text_content() or "")
-                and (x[1].text_content() or "").replace("\xa0", "").strip(),
+                lambda x: (
+                    len(x) > 1
+                    and self.translator("Seller's description") in (x[0].text_content() or "")
+                    and (x[1].text_content() or "").replace("\xa0", "").strip()
+                ),
                 # then, drill down from the second child
                 lambda x: self._children_with_cond(
                     x[1],
                     # find the an array of elements
                     lambda y: len(y) > 1,
                     # and return the texts.
-                    lambda y: f"""\n\n{self.translator("Seller's description")}\n\n{y[0].text_content() or self.translator("**unspecified**")}""",
+                    lambda y: (
+                        f"""\n\n{self.translator("Seller's description")}\n\n{y[0].text_content() or self.translator("**unspecified**")}"""
+                    ),
                 ),
             )
         except KeyboardInterrupt:
@@ -1282,16 +1695,20 @@ class FacebookAutoItemWithDescriptionPage(FacebookAutoItemWithAboutAndDescriptio
                 description_header,
                 # find an array of elements with the first one being "Seller's description"
                 # and the second child has actual content (not just whitespace)
-                lambda x: len(x) > 1
-                and self.translator("Seller's description") in (x[0].text_content() or "")
-                and (x[1].text_content() or "").replace("\xa0", "").strip(),
+                lambda x: (
+                    len(x) > 1
+                    and self.translator("Seller's description") in (x[0].text_content() or "")
+                    and (x[1].text_content() or "").replace("\xa0", "").strip()
+                ),
                 # then, drill down from the second child
                 lambda x: self._children_with_cond(
                     x[1],
                     # find the an array of elements
                     lambda y: len(y) > 2,
                     # and return the texts.
-                    lambda y: f"""\n\n{self.translator("Seller's description")}\n\n{y[1].text_content() or self.translator("**unspecified**")}""",
+                    lambda y: (
+                        f"""\n\n{self.translator("Seller's description")}\n\n{y[1].text_content() or self.translator("**unspecified**")}"""
+                    ),
                 ),
             )
         except KeyboardInterrupt:
@@ -1312,9 +1729,11 @@ class FacebookAutoItemWithDescriptionPage(FacebookAutoItemWithAboutAndDescriptio
                 description_header,
                 # find an array of elements with the first one being "Seller's description"
                 # and the second child has actual content (not just whitespace)
-                lambda x: len(x) > 1
-                and self.translator("Seller's description") in (x[0].text_content() or "")
-                and (x[1].text_content() or "").replace("\xa0", "").strip(),
+                lambda x: (
+                    len(x) > 1
+                    and self.translator("Seller's description") in (x[0].text_content() or "")
+                    and (x[1].text_content() or "").replace("\xa0", "").strip()
+                ),
                 # then, drill down from the second child
                 lambda x: self._children_with_cond(
                     x[1],

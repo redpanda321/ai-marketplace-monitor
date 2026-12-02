@@ -1,3 +1,4 @@
+import re
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
@@ -22,11 +23,20 @@ from .ai import (
 from .facebook import FacebookMarketplace
 from .marketplace import TItemConfig, TMarketplaceConfig
 from .notification import NotificationConfig
+from .public_web import PublicWebMarketplace
 from .region import RegionConfig
 from .user import User, UserConfig
 from .utils import MonitorConfig, Translator, hilight, merge_dicts
 
-supported_marketplaces = {"facebook": FacebookMarketplace}
+supported_marketplaces = {
+    "facebook": FacebookMarketplace,
+    "craigslist": PublicWebMarketplace,
+    "kijiji": PublicWebMarketplace,
+    "tesla": PublicWebMarketplace,
+    "cargurus": PublicWebMarketplace,
+    "carpages": PublicWebMarketplace,
+    "autotrader": PublicWebMarketplace,
+}
 supported_ai_backends = {
     "deepseek": DeepSeekBackend,
     "gemini": GeminiBackend,
@@ -192,11 +202,34 @@ class Config(Generic[TAIConfig, TItemConfig, TMarketplaceConfig]):
                     "marketplace" not in item_config
                     or item_config["marketplace"] == marketplace_name
                 ):
+                    item_fields = {x: y for x, y in item_config.items() if x != "marketplace"}
+                    country = item_fields.get("search_region")
+                    if isinstance(country, list) and len(country) == 1:
+                        country = country[0]
+                    if (
+                        marketplace_class is FacebookMarketplace
+                        and re.fullmatch(r"hanggent_u[1-9][0-9]*_w[1-9][0-9]*", item_name)
+                        and country in ("can", "usa")
+                    ):
+                        # This reserved namespace stores country as legacy metadata;
+                        # Explicit watch geometry is isolated from account defaults.
+                        account = self.marketplace[marketplace_name]
+                        explicit = item_fields.get("search_city") is not None
+                        cities = (
+                            item_fields.get("search_city") if explicit else account.search_city
+                        )
+                        item_fields.update(
+                            search_region=None,
+                            search_city=cities,
+                            city_name=None if explicit else account.city_name,
+                            radius=item_fields.get("radius") if explicit else account.radius,
+                            currency=("CAD" if country == "can" else "USD") if cities else None,
+                        )
                     # use the first available marketplace
                     self.item[item_name] = marketplace_class.get_item_config(
                         name=item_name,
                         marketplace=marketplace_name,
-                        **{x: y for x, y in item_config.items() if x != "marketplace"},
+                        **item_fields,
                     )
                     break
 
