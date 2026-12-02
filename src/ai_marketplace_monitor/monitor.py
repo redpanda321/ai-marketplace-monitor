@@ -655,24 +655,20 @@ class MarketplaceMonitor:
                 for listing in marketplace.search(item_config):
                     if len(rows) >= 500:
                         raise ValueError("Source result limit exceeded")
-                    regions = item_config.search_region
-                    region = (
-                        regions[0]
-                        if isinstance(regions, list) and len(set(regions)) == 1
-                        else regions
-                    )
-                    if region not in ("can", "usa"):
-                        raise ValueError("Run currency requires one verified region")
+                    normalized_price = listing.price
+                    if listing.price_type is not None:
+                        normalized_price = listing.field_evidence.get("price", {}).get("value")
                     rows.append(
                         {
                             **asdict(listing),
                             "url": listing.post_url,
-                            "currency": "CAD" if region == "can" else "USD",
+                            "price": normalized_price,
                         }
                     )
                 if not getattr(marketplace, "session_verified", False):
                     raise PermissionError("Marketplace session was not verified")
                 self.verified_session_candidate = marketplace.verified_session_candidate
+                self.search_coverage = getattr(marketplace, "search_coverage", None)
                 return rows
             self.search_item(marketplace_config, marketplace, item_config)
             return

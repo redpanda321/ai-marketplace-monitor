@@ -31,9 +31,11 @@ def main() -> int:
                 descriptor = os.open(candidate_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                     json.dump(candidate, stream)
-            Path(sys.argv[3]).write_text(
-                json.dumps({"session_valid": True, "results": rows}), encoding="utf-8"
-            )
+            result = {"session_valid": True, "results": rows}
+            coverage = getattr(monitor, "search_coverage", None)
+            if coverage is not None:
+                result["search_coverage"] = coverage
+            Path(sys.argv[3]).write_text(json.dumps(result), encoding="utf-8")
         return 0
     except PermissionError:
         return 2
