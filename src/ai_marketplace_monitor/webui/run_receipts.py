@@ -273,6 +273,17 @@ class RunReceipts:
                                 result_count=len(rows),
                                 results_digest=digest(identity, rows),
                             )
+                            coverage = result.get("search_coverage")
+                            if isinstance(coverage, dict):
+                                receipt["search_coverage"] = coverage
+                                receipt["search_coverage_digest"] = hashlib.sha256(
+                                    json.dumps(
+                                        {**identity, "search_coverage": coverage},
+                                        sort_keys=True,
+                                        separators=(",", ":"),
+                                        ensure_ascii=True,
+                                    ).encode()
+                                ).hexdigest()
                     elif code == 2:
                         receipt.update(
                             status="paused_needs_attention",

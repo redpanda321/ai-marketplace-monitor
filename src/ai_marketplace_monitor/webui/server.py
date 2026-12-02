@@ -452,6 +452,8 @@ def create_app(
                     if isinstance(body.get("max_price"), int)
                     else None,
                     enabled=body.get("enabled", True) is True,
+                    search_city=body.get("search_city"),
+                    search_radius_km=body.get("search_radius_km"),
                 ),
             )
             return {"ok": True, "watch_key": watch_key}

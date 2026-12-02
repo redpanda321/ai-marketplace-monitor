@@ -27,7 +27,7 @@ WATCH_KEY_RE = re.compile(r"^hanggent_u([1-9][0-9]*)_w[1-9][0-9]*$")
 
 @dataclass(frozen=True)
 class HanggentWatch:
-    """Watch country selects currency; the shared account owns Facebook search geometry."""
+    """Country selects currency; explicit watch geometry overrides account defaults."""
 
     search_phrases: list[str]
     search_region: str
@@ -35,6 +35,8 @@ class HanggentWatch:
     min_price: int | None = None
     max_price: int | None = None
     enabled: bool = True
+    search_city: str | None = None
+    search_radius_km: int | None = None
 
 
 class HanggentIntegrationService:
@@ -152,6 +154,16 @@ class HanggentIntegrationService:
             raise ValueError("At least one search phrase is required")
         if watch.search_region not in {"usa", "can"}:
             raise ValueError("search_region must be 'usa' or 'can'")
+        if watch.search_city is not None or watch.search_radius_km is not None:
+            if (
+                not isinstance(watch.search_city, str)
+                or not re.fullmatch(r"[a-z0-9_-]{1,80}", watch.search_city)
+                or type(watch.search_radius_km) is not int
+                or not 1 <= watch.search_radius_km <= 500
+            ):
+                raise ValueError(
+                    "search_city and search_radius_km require a valid city slug and radius 1..500"
+                )
         fields: list[tuple[str, Any]] = [
             ("search_phrases", phrases),
             ("search_region", watch.search_region),
@@ -163,6 +175,8 @@ class HanggentIntegrationService:
             fields.append(("min_price", watch.min_price))
         if watch.max_price is not None:
             fields.append(("max_price", watch.max_price))
+        if watch.search_city is not None:
+            fields.extend([("search_city", watch.search_city), ("radius", watch.search_radius_km)])
         section = [f"[item.{watch_key}]"]
         section.extend(f"{key} = {json.dumps(value)}" for key, value in fields)
         self._replace_item(user_id, watch_key, "\n".join(section) + "\n")

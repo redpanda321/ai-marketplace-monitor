@@ -32,12 +32,13 @@ def test_native_search_captures_only_after_live_marketplace_verification(
     page = SimpleNamespace(
         context=context,
         locator=lambda selector: SimpleNamespace(count=lambda: 0 if "input[" in selector else 1),
+        get_by_text=lambda *args: SimpleNamespace(count=lambda: 0),
     )
     marketplace = facebook.FacebookMarketplace.__new__(facebook.FacebookMarketplace)
     marketplace.page, marketplace.logger = page, None
     marketplace.require_verified_session = True
     marketplace.translator = lambda text: text
-    marketplace.goto_url = lambda url: setattr(
+    page.goto = lambda url, **kwargs: setattr(
         page, "url", "https://www.facebook.com/checkpoint/" if challenge else url
     )
     fields = dict.fromkeys(

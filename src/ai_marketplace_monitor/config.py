@@ -212,16 +212,18 @@ class Config(Generic[TAIConfig, TItemConfig, TMarketplaceConfig]):
                         and country in ("can", "usa")
                     ):
                         # This reserved namespace stores country as legacy metadata;
-                        # Hanggent Facebook watches share the account's search geometry.
+                        # Explicit watch geometry is isolated from account defaults.
                         account = self.marketplace[marketplace_name]
+                        explicit = item_fields.get("search_city") is not None
+                        cities = (
+                            item_fields.get("search_city") if explicit else account.search_city
+                        )
                         item_fields.update(
                             search_region=None,
-                            search_city=account.search_city,
-                            city_name=account.city_name,
-                            radius=account.radius,
-                            currency=("CAD" if country == "can" else "USD")
-                            if account.search_city
-                            else None,
+                            search_city=cities,
+                            city_name=None if explicit else account.city_name,
+                            radius=item_fields.get("radius") if explicit else account.radius,
+                            currency=("CAD" if country == "can" else "USD") if cities else None,
                         )
                     # use the first available marketplace
                     self.item[item_name] = marketplace_class.get_item_config(

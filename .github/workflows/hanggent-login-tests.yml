@@ -57,6 +57,8 @@ jobs:
         run: |
           files=(
             src/ai_marketplace_monitor/facebook.py
+            src/ai_marketplace_monitor/config.py
+            src/ai_marketplace_monitor/listing.py
             src/ai_marketplace_monitor/facebook_session.py
             src/ai_marketplace_monitor/monitor.py
             src/ai_marketplace_monitor/tenant_worker.py
@@ -64,6 +66,7 @@ jobs:
             src/ai_marketplace_monitor/webui/hanggent_integration.py
             tests/test_run_receipts.py
             tests/test_native_session_candidate.py
+            tests/test_search_quality.py
           )
           uv run --no-sync ruff check --no-fix "${files[@]}"
           uv run --no-sync ruff format --check "${files[@]}"
@@ -82,6 +85,7 @@ jobs:
             tests/test_account_city_status.py \
             tests/test_hanggent_integration.py \
             tests/test_facebook_acquisition_scope.py \
+            tests/test_search_quality.py \
             tests/test_recaptcha_login_requests.py \
             tests/test_run_receipts.py \
             tests/test_native_session_candidate.py \
